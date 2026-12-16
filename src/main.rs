@@ -4,6 +4,9 @@ mod apk_library;
 mod authentication;
 mod bulk_milk_log;
 mod companies;
+mod ota;
+mod apk_updates;
+mod fleet;
 mod configuration;
 mod meter_ocr;
 mod telemetry;
@@ -20,7 +23,7 @@ use tracing_subscriber::EnvFilter;
 use crate::{
     authentication::{guard::require_auth, login::login_route, signup::signup_route},
     bulk_milk_log::submissions::bulk_milk_log_route,
-    companies::operations::companies_route,
+    companies::operations::{companies_route, company_backend_route},
     configuration::operations::version_control,
     meter_ocr::operations::meter_ocr_route,
     telemetry::pings::telemetry_route,
@@ -55,7 +58,8 @@ println!("Signup mounted at: {}", &signup_path);
     let connect_options = PgConnectOptions::from_str(&database_url)?.statement_cache_capacity(0);
     let db = Arc::new(
         PgPoolOptions::new()
-            .max_connections(10)
+            // DB_MAX_CONNECTIONS: optional, e.g. 1 for a single-connection test database.
+            .max_connections(env::var("DB_MAX_CONNECTIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(10))
             .connect_with(connect_options)
             .await?,
     );
@@ -81,6 +85,15 @@ println!("Signup mounted at: {}", &signup_path);
             &format!("{base_path}/companies"),
             companies_route(db.clone()).route_layer(middleware::from_fn(require_auth)),
         )
+        // Public/no-login: the app asks which ERP a company uses (legacy or
+        // v2) before sign-in. Read-only, returns only that one value.
+        .nest(&format!("{base_path}/company-backend"), company_backend_route(db.clone()))
+        // OTA bundles: phones POST /updates (public, same JSON the ERP sent);
+        // the console manages builds, rollbacks and reports under /ota.
+        .nest(&format!("{base_path}/updates"), ota::updates_route(db.clone()))
+        .nest(&format!("{base_path}/ota"), ota::ota_route(db.clone()))
+        .nest(&format!("{base_path}/apk"), apk_updates::apk_route(db.clone()))
+        .nest(&format!("{base_path}/fleet"), fleet::fleet_route(db.clone()))
         .nest(&format!("{base_path}/telemetry"), telemetry_route(db.clone()))
         // Public/no-login, same trust model as /configure and /telemetry above
         // (see meter_ocr::operations::meter_ocr_route's doc comment for why
@@ -101,6 +114,9 @@ println!("Signup mounted at: {}", &signup_path);
         // load fleet summary" on the dashboard with nothing to go on. This
         // converts any panic into a normal logged 500 JSON response instead.
         .layer(tower_http::catch_panic::CatchPanicLayer::custom(handle_panic));
+
+    // Nightly backup of the configurator's database (fleet.rs; BACKUP_DIR).
+    fleet::start_nightly_backups(db.clone());
 
     let addr = SocketAddr::from(([0, 0, 0, 0], 8000));
     let listener = TcpListener::bind(addr).await?;

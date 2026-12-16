@@ -33,4 +33,6 @@ uuid = { version = "1", features = ["serde", "v4"] }
 chrono = { version = "0.4.45", features = ["clock","serde"] }
 
 sha2 = "0.10"
+# Verifies OTA bundle manifest signatures on upload (src/ota.rs).
+ed25519-dalek = "2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

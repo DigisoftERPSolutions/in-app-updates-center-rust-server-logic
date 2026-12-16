@@ -32,6 +32,8 @@ pub struct CompanyPayload {
     pub company_url: String,
     #[serde(default)]
     pub site_key: String,
+    /// 'legacy' | 'v2'; absent or 'auto' leaves it unset (the app detects it).
+    pub backend: Option<String>,
 }
 
 fn default_prefix() -> String {
@@ -46,6 +48,8 @@ pub struct CompanyUpdatePayload {
     pub company_prefix: Option<String>,
     pub company_url: Option<String>,
     pub site_key: Option<String>,
+    /// 'legacy' | 'v2' | 'auto' (clears it); absent keeps the current value.
+    pub backend: Option<String>,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -57,6 +61,7 @@ pub struct CompanyRow {
     pub company_prefix: String,
     pub company_url: String,
     pub site_key: String,
+    pub backend: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -88,7 +93,7 @@ pub async fn list_companies(
     let rows = sqlx::query_as::<_, CompanyRow>(
         r#"
         SELECT id, site_name, site_description, branch_, company_prefix,
-               company_url, site_key, created_at, updated_at
+               company_url, site_key, backend, created_at, updated_at
         FROM companies
         WHERE $1 = '' OR site_name ILIKE $1 OR branch_ ILIKE $1 OR company_url ILIKE $1
         ORDER BY site_name ASC, branch_ ASC
@@ -153,12 +158,17 @@ pub async fn create_company(
         )
             .into_response();
     }
+    let backend = match parse_backend(payload.backend.as_deref()) {
+        Ok(Some(BackendChange::Set(value))) => Some(value),
+        Ok(_) => None,
+        Err(response) => return response,
+    };
 
     let result = sqlx::query_as::<_, CompanyRow>(
         r#"
-        INSERT INTO companies (site_name, site_description, branch_, company_prefix, company_url, site_key, updated_at)
-        VALUES ($1, $2, $3, $4, $5, $6, NOW())
-        RETURNING id, site_name, site_description, branch_, company_prefix, company_url, site_key, created_at, updated_at
+        INSERT INTO companies (site_name, site_description, branch_, company_prefix, company_url, site_key, backend, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+        RETURNING id, site_name, site_description, branch_, company_prefix, company_url, site_key, backend, created_at, updated_at
         "#,
     )
     .bind(&payload.site_name)
@@ -167,6 +177,7 @@ pub async fn create_company(
     .bind(&payload.company_prefix)
     .bind(&payload.company_url)
     .bind(&payload.site_key)
+    .bind(backend)
     .fetch_one(db.as_ref())
     .await;
 
@@ -194,6 +205,13 @@ pub async fn update_company(
     Path(id): Path<i64>,
     Json(payload): Json<CompanyUpdatePayload>,
 ) -> impl IntoResponse {
+    // $8: whether the body changes backend at all; $9: the new value (NULL = auto).
+    let (change_backend, backend) = match parse_backend(payload.backend.as_deref()) {
+        Ok(Some(BackendChange::Set(value))) => (true, Some(value)),
+        Ok(Some(BackendChange::Clear)) => (true, None),
+        Ok(None) => (false, None),
+        Err(response) => return response,
+    };
     let result = sqlx::query_as::<_, CompanyRow>(
         r#"
         UPDATE companies SET
@@ -203,9 +221,10 @@ pub async fn update_company(
             company_prefix = COALESCE($5, company_prefix),
             company_url = COALESCE($6, company_url),
             site_key = COALESCE($7, site_key),
+            backend = CASE WHEN $8 THEN $9 ELSE backend END,
             updated_at = NOW()
         WHERE id = $1
-        RETURNING id, site_name, site_description, branch_, company_prefix, company_url, site_key, created_at, updated_at
+        RETURNING id, site_name, site_description, branch_, company_prefix, company_url, site_key, backend, created_at, updated_at
         "#,
     )
     .bind(id)
@@ -215,6 +234,8 @@ pub async fn update_company(
     .bind(&payload.company_prefix)
     .bind(&payload.company_url)
     .bind(&payload.site_key)
+    .bind(change_backend)
+    .bind(backend)
     .fetch_optional(db.as_ref())
     .await;
 
@@ -267,6 +288,76 @@ pub async fn delete_company(
             .into_response(),
         Err(e) => {
             tracing::error!("[COMPANIES] delete failed: {e}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Database error" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+enum BackendChange {
+    Set(String),
+    Clear,
+}
+
+/// Reads a `backend` field: 'legacy' / 'v2' set it, 'auto' or '' clear it.
+fn parse_backend(value: Option<&str>) -> Result<Option<BackendChange>, axum::response::Response> {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        None => Ok(None),
+        Some(v) if v == "legacy" || v == "v2" => Ok(Some(BackendChange::Set(v))),
+        Some(v) if v.is_empty() || v == "auto" => Ok(Some(BackendChange::Clear)),
+        Some(_) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "backend must be legacy, v2 or auto" })),
+        )
+            .into_response()),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BackendLookup {
+    pub company_url: String,
+    #[serde(default = "default_prefix")]
+    pub company_prefix: String,
+}
+
+/// Public, read-only: which ERP the app should talk to for one company.
+/// Mounted outside the admin guard (the app calls it before anyone signs in).
+/// Answers only the backend value, never other directory fields.
+pub fn company_backend_route(db: Arc<PgPool>) -> Router {
+    Router::new().route("/", get(company_backend)).with_state(db)
+}
+
+/// GET /company-backend?company_url=..&company_prefix=..
+/// -> { "backend": "legacy" | "v2" | null }  (null: not set, or not in the directory)
+pub async fn company_backend(
+    State(db): State<Arc<PgPool>>,
+    Query(params): Query<BackendLookup>,
+) -> impl IntoResponse {
+    // Match the URL with or without its trailing slash, case-insensitively.
+    let url = params.company_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let row: Result<Option<(Option<String>,)>, _> = sqlx::query_as(
+        r#"
+        SELECT backend FROM companies
+        WHERE lower(rtrim(company_url, '/')) = $1 AND company_prefix = $2
+        LIMIT 1
+        "#,
+    )
+    .bind(&url)
+    .bind(params.company_prefix.trim())
+    .fetch_optional(db.as_ref())
+    .await;
+
+    match row {
+        Ok(found) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "backend": found.and_then(|r| r.0) })),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::error!("[COMPANIES] backend lookup failed: {e}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": "Database error" })),

@@ -35,6 +35,12 @@ pub struct TelemetryPayload {
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub location_accuracy: Option<f64>,
+    /// Fleet report (migration 013): optional, older apps don't send them.
+    pub app_line: Option<String>,
+    pub backend: Option<String>,
+    pub version_code: Option<String>,
+    pub flavor: Option<String>,
+    pub bundle_id: Option<String>,
 }
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -147,6 +153,11 @@ pub fn telemetry_route(db: Arc<PgPool>) -> Router {
         .with_state(db)
 }
 
+/// Optional text fields: trimmed, capped, empty → NULL.
+fn short(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().chars().take(80).collect::<String>()).filter(|s| !s.is_empty())
+}
+
 fn extract_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
     if let Some(val) = headers.get("x-forwarded-for") {
         if let Ok(s) = val.to_str() {
@@ -185,8 +196,9 @@ async fn post_telemetry(
         INSERT INTO app_pings
             (company_url, company_prefix, company_name, user_id,
              app_version, abi, model, brand, android_version,
-             device_id, ip_address, client_timestamp, lat, lon, location_accuracy)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+             device_id, ip_address, client_timestamp, lat, lon, location_accuracy,
+             app_line, backend, version_code, flavor, bundle_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
         "#,
     )
     .bind(payload.company_url.unwrap_or_default())
@@ -204,6 +216,11 @@ async fn post_telemetry(
     .bind(lat)
     .bind(lon)
     .bind(location_accuracy)
+    .bind(short(payload.app_line))
+    .bind(short(payload.backend))
+    .bind(short(payload.version_code))
+    .bind(short(payload.flavor))
+    .bind(short(payload.bundle_id))
     .execute(db.as_ref())
     .await;
 
